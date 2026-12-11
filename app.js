@@ -39,6 +39,11 @@ const helpOptions = {
     fetches: 'How many tracks to download at the same time. Default 5'
 }
 
+const browserHeaders = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml'
+}
+
 function showHelp(options) {
     console.info(`Usage: THIS_PROGRAM [OPTIONS...] ALBUM_URL`)
     Object.entries(options).forEach(([key, value]) => {
@@ -55,29 +60,28 @@ function parseAlbumData(html) {
         .text().trim().split(' - ', 2).toReversed()
 
     const coverURL = $('.album-img').attr('src')
+    const trackList = $('#album-tracklist').length
+        ? $('#album-tracklist .playlist__item')
+        : $('.playlist__item')
 
     const parseTracks = (index, element) => {
         const $item = $(element)
 
-        const trackNo = $item.find('.playlist__position').text().trim().padStart(2, '0')
-        const title = $item.find('.playlist__details a.strong').text().trim()
-        const path = $item
-            .find('.playlist__control.play').attr('data-url') || restoreSongPath($item)
+        const trackNo = ($item.find('.tracklist__position-number, .playlist__position').first().text().trim() || `${index + 1}`).padStart(2, '0')
+        const title = $item.find('.tracklist__title a, .playlist__details a.strong').first().text().trim()
+        const path = $item.find('.playlist__control.play').attr('data-url') || restoreSongPath($item)
 
-        return { trackNo, title, path }
+        return title && path ? { trackNo, title, path } : null
     }
-    const tracks = $('.playlist__item').map(parseTracks).toArray()
+    const tracks = trackList.map(parseTracks).toArray()
 
     return { artist, album, coverURL, tracks }
 }
 
 function restoreSongPath(songElement) {
-    const href = songElement
-        .find('.playlist__heading')
-        .find('.strong')
-        .attr('href')
-        .split('/')
-        .at(-1)
+    const link = songElement.find('.playlist__heading .strong, .tracklist__title a').first().attr('href')
+    if (!link) return
+    const href = link.split('/').at(-1)
     const songId = href.split('-').at(-1)
     const songRawName = href.split('-').slice(0, -1).join('-') + '.mp3'
 
@@ -94,18 +98,21 @@ async function downloadFile(url, filename) {
     let filehandle
     try {
         filehandle = await open(filename, 'wx')
-        const writer = filehandle.createWriteStream()
-
-        const res = await fetch(url)
+        const res = await fetch(url, { headers: { ...browserHeaders, Referer: albumURL.href } })
         if (!res.ok) {
             console.warn(`Server responds with status ${res.status}. The file at ${url} cannot be downloaded`)
             await rm(filename)
             return
         }
 
+        const contentType = res.headers.get('content-type') || ''
+        if (filename.endsWith('.mp3') && !contentType.toLowerCase().includes('audio/')) {
+            throw new Error(`The track request returned ${contentType || 'an unknown content type'} instead of audio`)
+        }
+
         console.info(`Start downloading: ${url}`)
 
-        await pipeline(res.body, Readable.fromWeb, writer)
+        await pipeline(res.body, Readable.fromWeb, filehandle.createWriteStream())
         console.info(`Finished: ${filename}`)
     } catch (error) {
         if (error.cause?.code === 'ENOTFOUND') {
@@ -152,9 +159,16 @@ if (help) {
 
 const albumURL = new URL(parsedArgs.positionals[0])
 
-const siteResponse = await fetch(albumURL)
+const siteResponse = await fetch(albumURL, { headers: browserHeaders })
+if (!siteResponse.ok) {
+    throw new Error(`Album page request failed with HTTP ${siteResponse.status} ${siteResponse.statusText}`)
+}
 const albumPage = await siteResponse.text()
 const albumData = parseAlbumData(albumPage)
+
+if (!albumData.tracks.length) {
+    throw new Error('No downloadable tracks found on the album page')
+}
 
 const albumDataCleaned = {
     ...albumData,
